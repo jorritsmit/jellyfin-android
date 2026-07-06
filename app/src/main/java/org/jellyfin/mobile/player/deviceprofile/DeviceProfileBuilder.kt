@@ -1,7 +1,11 @@
 package org.jellyfin.mobile.player.deviceprofile
 
+import android.content.Context
+import android.hardware.display.DisplayManager
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
+import android.view.Display
 import org.jellyfin.mobile.app.AppPreferences
 import org.jellyfin.mobile.utils.Constants
 import org.json.JSONObject
@@ -18,9 +22,11 @@ import org.jellyfin.sdk.model.api.ProfileConditionValue
 import org.jellyfin.sdk.model.api.SubtitleDeliveryMethod
 import org.jellyfin.sdk.model.api.SubtitleProfile
 import org.jellyfin.sdk.model.api.TranscodingProfile
+import org.jellyfin.sdk.model.api.VideoRangeType
 
 class DeviceProfileBuilder(
     private val appPreferences: AppPreferences,
+    private val context: Context,
 ) {
     private val supportedVideoCodecs: Array<Array<String>>
     private val supportedAudioCodecs: Array<Array<String>>
@@ -151,6 +157,11 @@ class DeviceProfileBuilder(
             }
         }
 
+        // Restrict direct play to video range types the display can actually present. The rest of the
+        // profile comes from decoder capabilities, which cover more than an SDR panel can show, so
+        // without this the server would direct play HDR and render it incorrectly (e.g. washed out).
+        codecProfiles.add(buildVideoRangeCodecProfile())
+
         val subtitleProfiles = when {
             appPreferences.exoPlayerDirectPlayAss -> {
                 getSubtitleProfiles(EXO_EMBEDDED_SUBTITLES + SUBTITLES_SSA, EXO_EXTERNAL_SUBTITLES + SUBTITLES_SSA)
@@ -194,6 +205,56 @@ class DeviceProfileBuilder(
                 ),
             ),
         )
+    }
+
+    private fun buildVideoRangeCodecProfile(): CodecProfile = CodecProfile(
+        type = CodecType.VIDEO,
+        applyConditions = listOf(),
+        conditions = listOf(
+            ProfileCondition(
+                condition = ProfileConditionType.EQUALS_ANY,
+                property = ProfileConditionValue.VIDEO_RANGE_TYPE,
+                value = getSupportedVideoRangeTypes().joinToString("|") { it.serialName },
+                isRequired = false,
+            ),
+        ),
+    )
+
+    /**
+     * The set of [VideoRangeType]s the current display can actually present. SDR (and unknown, so
+     * untagged content still direct plays) is always included; HDR range types are only added when the
+     * display reports support for the matching HDR type.
+     */
+    private fun getSupportedVideoRangeTypes(): Set<VideoRangeType> {
+        val display = getDefaultDisplay()
+        val supportedHdrTypes = when {
+            display == null -> null
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> display.mode?.supportedHdrTypes
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.N -> {
+                @Suppress("DEPRECATION")
+                display.hdrCapabilities?.supportedHdrTypes
+            }
+            else -> null
+        }
+
+        val rangeTypes = mutableSetOf(VideoRangeType.SDR, VideoRangeType.UNKNOWN)
+        val hdrTypes = supportedHdrTypes ?: return rangeTypes
+
+        if (Display.HdrCapabilities.HDR_TYPE_HDR10 in hdrTypes) rangeTypes += VideoRangeType.HDR10
+        if (Display.HdrCapabilities.HDR_TYPE_HLG in hdrTypes) rangeTypes += VideoRangeType.HLG
+        if (Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS in hdrTypes) rangeTypes += VideoRangeType.HDR10_PLUS
+        if (Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION in hdrTypes) {
+            rangeTypes += VideoRangeType.DOVI
+            rangeTypes += VideoRangeType.DOVI_WITH_HDR10
+            rangeTypes += VideoRangeType.DOVI_WITH_HLG
+            rangeTypes += VideoRangeType.DOVI_WITH_SDR
+        }
+        return rangeTypes
+    }
+
+    private fun getDefaultDisplay(): Display? {
+        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        return displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
     }
 
     private fun getSubtitleProfiles(embedded: Array<String>, external: Array<String>): List<SubtitleProfile> = ArrayList<SubtitleProfile>().apply {
